@@ -14,3 +14,4 @@
 # 签名配置包含个人密码，不入库
 /build-profile.json5
 /.omo
+/release
