@@ -10,7 +10,22 @@
         "type": "HarmonyOS",
         "material": {
           "certpath": "",
-          "keyAlias": "",
+          "keyAlias": "debugKey",
+          "keyPassword": "",
+          "profile": "",
+          "signAlg": "SHA256withECDSA",
+          "storeFile": "",
+          "storePassword": ""
+        }
+      },
+      // release：AGC 发布证书与发布 Profile（app_gallery 类型），
+      // 用于 AppGallery 上传包，参见 BuildHarmonyOS.sh 的 release 模式。
+      {
+        "name": "release",
+        "type": "HarmonyOS",
+        "material": {
+          "certpath": "",
+          "keyAlias": "debugKey",
           "keyPassword": "",
           "profile": "",
           "signAlg": "SHA256withECDSA",
@@ -23,6 +38,19 @@
       {
         "name": "default",
         "signingConfig": "default",
+        "targetSdkVersion": "6.1.0(23)",
+        "compatibleSdkVersion": "6.1.0(23)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      },
+      {
+        "name": "release",
+        "signingConfig": "release",
         "targetSdkVersion": "6.1.0(23)",
         "compatibleSdkVersion": "6.1.0(23)",
         "runtimeOS": "HarmonyOS",
@@ -51,7 +79,8 @@
         {
           "name": "default",
           "applyToProducts": [
-            "default"
+            "default",
+            "release"
           ]
         }
       ]
