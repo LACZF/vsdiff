@@ -1,6 +1,7 @@
 import { display } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { image } from '@kit.ImageKit';
 import { picker } from '@kit.CoreFileKit';
 import { AppTheme } from '../common/Theme';
 import { Format } from '../common/Format';
@@ -22,9 +23,74 @@ import { HistoryService } from '../core/HistoryService';
 import { TextBufferPatchResult, TextPatchEngine } from '../core/TextPatch';
 import { BinaryRowSource } from './BinaryRowSource';
 
+/** 占位行的内容：零宽空格，渲染上不可见。读取编辑器文本时整行等于它的行会被剔除。 */
+const PAD_MARKER: string = '\u200B';
+
+function lineCells(line: string): number {
+  let cells: number = 0;
+  for (let j = 0; j < line.length; j++) {
+    cells += line.charCodeAt(j) === 9 ? 4 : 1;
+  }
+  return cells;
+}
+
 class EditorLineStyle {
   type: DiffRowType = DiffRowType.Equal;
   segments: Array<DiffSegment> = [];
+  /** 预留空位行：对侧新增/删除块在本侧补齐对齐用的空行。 */
+  placeholder: boolean = false;
+}
+
+/** 一段连续的预留空位区域：斜线底纹覆盖的矩形。 */
+class PlaceholderRun {
+  top: number = 0;
+  height: number = 0;
+}
+
+/** 一次程序化垂直滚动的记录：目标偏移 + 时间，用于识别滚动事件里的回声。 */
+class ScrollEchoMark {
+  y: number = 0;
+  at: number = 0;
+}
+
+/**
+ * 编辑器一侧的“补齐后行模型”。
+ * 为了让左右编辑器逐行对齐，本侧缺失的行（对侧的新增块）用占位行补齐；
+ * 所有编辑器相关的偏移、行号、高度都基于这个补齐后的行序列。
+ * realAt[i] 为 0 表示第 i+1 行是占位行，否则是对应缓冲区的真实行号。
+ */
+class EditorPad {
+  lines: Array<string> = [''];
+  starts: Array<number> = [0];
+  realAt: Array<number> = [1];
+  indexByReal: Map<number, number> = new Map<number, number>();
+  count: number = 1;
+  totalLength: number = 0;
+  maxCells: number = 0;
+  text: string = '';
+  version: number = 0;
+
+  fill(lines: Array<string>, realAt: Array<number>,
+    indexByReal: Map<number, number>): void {
+    this.lines = lines;
+    this.realAt = realAt;
+    this.indexByReal = indexByReal;
+    this.count = lines.length;
+    this.text = lines.join('\n');
+    this.starts = [];
+    let offset: number = 0;
+    let maxCells: number = 0;
+    for (let i = 0; i < lines.length; i++) {
+      this.starts.push(offset);
+      offset += lines[i].length + 1;
+      const cells: number = lineCells(lines[i]);
+      if (cells > maxCells) {
+        maxCells = cells;
+      }
+    }
+    this.totalLength = Math.max(0, offset - 1);
+    this.maxCells = maxCells;
+  }
 }
 
 /** 中间合并栏里的一项 = 一个差异块的箭头组：gap 是组上方要留出的空白高度，组内 ←/→ 并排一行。 */
@@ -72,8 +138,9 @@ export struct DiffView {
   // 否则空白对比从 1 行开始编辑后，行号栏会一直停在第一行、编辑器也不会跟着变高。
   @State leftLineCount: number = 1;
   @State rightLineCount: number = 1;
-  @State leftBufferMaxCells: number = 0;
-  @State rightBufferMaxCells: number = 0;
+  // 补齐占位行后的编辑器行模型：驱动行号栏、编辑器高度、内容宽度和滚动联动。
+  @State leftPad: EditorPad = new EditorPad();
+  @State rightPad: EditorPad = new EditorPad();
   @State leftDirty: boolean = false;
   @State rightDirty: boolean = false;
   @State focusedSide: number = 0;
@@ -85,19 +152,40 @@ export struct DiffView {
   private scroller: ListScroller = new ListScroller();
   private leftEditorScroller: Scroller = new Scroller();
   private rightEditorScroller: Scroller = new Scroller();
+  // 编辑器内容横向滚动：滑动条固定在面板底部，内容过长时可以拖动查看整行。
+  private leftHEditorScroller: Scroller = new Scroller();
+  private rightHEditorScroller: Scroller = new Scroller();
+  @State leftHViewport: number = 0;
+  @State rightHViewport: number = 0;
+  @State leftHOffset: number = 0;
+  @State rightHOffset: number = 0;
+  private leftHDragBase: number = 0;
+  private rightHDragBase: number = 0;
+  // 两侧编辑器横向滚动联动：刚被程序化滚动的一侧，其滚动事件直接丢弃。
+  private hScrollRelaySide: number = -1;
+  // 预留空位的斜线底纹贴图：运行时生成 8x8 像素的小瓷砖，按 XY 平铺。
+  @State hatchTile: image.PixelMap | undefined = undefined;
+  // 两侧编辑器的实测渲染高度：RichEditor 不设固定高度、随内容自适应（见 faqs-arkui-667），
+  // 通过 onAreaChange 读回真实高度；行号栏高度、底纹定位、滚动换算都以实测值为准。
+  // 之前按估算/探针行高给 RichEditor 设固定高度，只要和真实渲染有零点几像素的累计误差，
+  // 内容就会超出固定高度，RichEditor 随即开启内部滚动并抢占滑动手势，外层反而滑不动。
+  @State leftEditorRenderHeight: number = 0;
+  @State rightEditorRenderHeight: number = 0;
   // 中间合并栏的滚动容器：内容是按差异块排好的箭头，偏移跟随编辑器。
   private mergeScroller: Scroller = new Scroller();
   private displayLimit: number = 5000;
   private binarySource: BinaryRowSource = new BinaryRowSource();
   private viewportWidth: number = 360;
   private listWindowY: number = 0;
+  // 只读差异列表的可视区宽度：关闭自动换行时用它保证列表至少铺满可视区。
+  @State listViewportWidth: number = 0;
   private leftEditorViewportHeight: number = 420;
   private rightEditorViewportHeight: number = 420;
-  // 同步滚动时记录本侧被程序化设置的偏移，避免两侧互相触发形成回环。
-  private leftSyncedOffset: number = -1;
-  private rightSyncedOffset: number = -1;
-  // 刚被程序化滚动的一侧，它的下一次滚动事件是我们自己造成的，直接丢弃。
-  private scrollRelaySide: number = -1;
+  // 程序化垂直滚动的近期目标记录（回声识别用）：只比对单一“最新目标”不可靠——
+  // 快速拖动时发给对方的多个 scrollTo 会在飞行中被顶替，旧回声晚到时对不上最新值，
+  // 会被误判成用户滑动，引发两侧互相回拉。这里保留近几百毫秒内的全部目标，命中任一即视为回声。
+  private leftScrollMarks: Array<ScrollEchoMark> = [];
+  private rightScrollMarks: Array<ScrollEchoMark> = [];
   // 每侧编辑器中当前选区覆盖的起止行（1 基），用于“所选行”合并。
   @State leftSelStartLine: number = 0;
   @State leftSelEndLine: number = 0;
@@ -117,12 +205,13 @@ export struct DiffView {
   private rightLoaded: LoadedText = new LoadedText();
   private leftBufferLines: Array<string> = [''];
   private rightBufferLines: Array<string> = [''];
-  private leftLineStarts: Array<number> = [0];
-  private rightLineStarts: Array<number> = [0];
-  private leftLineNoCacheCount: number = -1;
+  private leftLineNoCacheVersion: number = -1;
   private leftLineNoCacheText: string = '';
-  private rightLineNoCacheCount: number = -1;
+  private rightLineNoCacheVersion: number = -1;
   private rightLineNoCacheText: string = '';
+  private padVersion: number = 0;
+  // 只读差异列表在关闭自动换行时按最长行计算整体宽度，外面套一层横向滚动。
+  private listMaxCells: number = 0;
   private leftSavedText: string = '';
   private rightSavedText: string = '';
   private buffersLoaded: boolean = false;
@@ -166,6 +255,33 @@ export struct DiffView {
   private lineHeightPx(): number {
     // 行高按字号的 1.25 倍计算，尽量压缩行间空白。
     return Math.max(this.diffFontSize + 1, Math.round(this.diffFontSize * 1.25));
+  }
+
+  private editorRenderHeightForSide(side: number): number {
+    return side === 0 ? this.leftEditorRenderHeight : this.rightEditorRenderHeight;
+  }
+
+  private setEditorRenderHeight(side: number, height: number): void {
+    if (side === 0) {
+      this.leftEditorRenderHeight = height;
+    } else {
+      this.rightEditorRenderHeight = height;
+    }
+  }
+
+  /** 编辑器行距：由实测渲染高度反推（(高度-顶部内边距)/行数），未测得时退回估算值。 */
+  private editorAdvance(side: number): number {
+    const height: number = this.editorRenderHeightForSide(side);
+    const count: number = this.padForSide(side).count;
+    if (height > 0 && count > 0) {
+      return (height - this.editorTextTopInset()) / count;
+    }
+    return this.lineHeightPx();
+  }
+
+  /** 编辑器文本相对组件顶部的内边距，预留空位底纹的定位必须加上同样的偏移。 */
+  private editorTextTopInset(): number {
+    return 4;
   }
 
   private gutterWidth(): number {
@@ -304,40 +420,12 @@ export struct DiffView {
     return text.length === 0 ? [''] : text.split('\n');
   }
 
-  private maxLineCells(lines: Array<string>): number {
-    let maxCells: number = 0;
-    for (let i = 0; i < lines.length; i++) {
-      let cells: number = 0;
-      for (let j = 0; j < lines[i].length; j++) {
-        cells += lines[i].charCodeAt(j) === 9 ? 4 : 1;
-      }
-      if (cells > maxCells) {
-        maxCells = cells;
-      }
-    }
-    return maxCells;
-  }
-
-  private lineStartsOf(lines: Array<string>): Array<number> {
-    const starts: Array<number> = [];
-    let offset: number = 0;
-    for (let i = 0; i < lines.length; i++) {
-      starts.push(offset);
-      offset += lines[i].length + 1;
-    }
-    return starts;
-  }
-
   private setBufferForSide(side: number, text: string): void {
     const oldCount: number = side === 0 ? this.leftBufferLines.length : this.rightBufferLines.length;
     const lines: Array<string> = this.splitBufferLines(text);
-    const starts: Array<number> = this.lineStartsOf(lines);
-    const maxCells: number = this.maxLineCells(lines);
     const lineCountChanged: boolean = oldCount !== lines.length;
     if (side === 0) {
       this.leftBufferLines = lines;
-      this.leftLineStarts = starts;
-      this.leftBufferMaxCells = maxCells;
       this.leftLineCount = lines.length;
       this.leftBuffer = text;
       if (lineCountChanged) {
@@ -345,8 +433,6 @@ export struct DiffView {
       }
     } else {
       this.rightBufferLines = lines;
-      this.rightLineStarts = starts;
-      this.rightBufferMaxCells = maxCells;
       this.rightLineCount = lines.length;
       this.rightBuffer = text;
       if (lineCountChanged) {
@@ -480,10 +566,12 @@ export struct DiffView {
   }
 
   private buildEditorLines(side: number): Array<EditorLineStyle> {
-    const count: number = this.bufferLineCount(side);
+    const pad: EditorPad = this.padForSide(side);
     const lines: Array<EditorLineStyle> = [];
-    for (let i = 0; i < count; i++) {
-      lines.push(new EditorLineStyle());
+    for (let i = 0; i < pad.count; i++) {
+      const style: EditorLineStyle = new EditorLineStyle();
+      style.placeholder = pad.realAt[i] === 0;
+      lines.push(style);
     }
     for (let i = 0; i < this.session.rows.length; i++) {
       const row: DiffRow = this.session.rows[i];
@@ -491,16 +579,154 @@ export struct DiffView {
         continue;
       }
       const no: number = side === 0 ? row.leftNo : row.rightNo;
-      if (no > 0 && no <= count) {
-        lines[no - 1].type = row.type;
-        lines[no - 1].segments = side === 0 ? row.leftSegments : row.rightSegments;
+      if (no <= 0) {
+        continue;
       }
+      const idx: number | undefined = pad.indexByReal.get(no);
+      if (idx === undefined || idx < 1 || idx > lines.length) {
+        continue;
+      }
+      lines[idx - 1].type = row.type;
+      lines[idx - 1].segments = side === 0 ? row.leftSegments : row.rightSegments;
+      lines[idx - 1].placeholder = false;
     }
     return lines;
   }
 
+  private padForSide(side: number): EditorPad {
+    return side === 0 ? this.leftPad : this.rightPad;
+  }
+
+  private setPadForSide(side: number, pad: EditorPad): void {
+    this.padVersion += 1;
+    pad.version = this.padVersion;
+    if (side === 0) {
+      this.leftPad = pad;
+    } else {
+      this.rightPad = pad;
+    }
+  }
+
+  private updatePadFromEditor(side: number, raw: string): void {
+    this.setPadForSide(side, this.padFromRawText(raw));
+  }
+
+  /**
+   * 按差异行构建一侧的补齐行模型：本侧存在的行照常显示，
+   * 对侧独有的行（右侧新增块）在本侧插入一个占位空行，
+   * 使左右编辑器逐行对齐、滚动联动不错位。
+   */
+  private buildPadFromRows(side: number): EditorPad {
+    const pad: EditorPad = new EditorPad();
+    const realLines: Array<string> = this.bufferLines(side);
+    const rows: Array<DiffRow> = this.session.rows;
+    const lines: Array<string> = [];
+    const realAt: Array<number> = [];
+    const indexByReal: Map<number, number> = new Map<number, number>();
+    let maxNo: number = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row: DiffRow = rows[i];
+      if (row.type === DiffRowType.Separator) {
+        continue;
+      }
+      const no: number = side === 0 ? row.leftNo : row.rightNo;
+      if (no > 0) {
+        if (no > maxNo) {
+          maxNo = no;
+        }
+        lines.push(no <= realLines.length ? realLines[no - 1] : '');
+        realAt.push(no);
+        indexByReal.set(no, lines.length);
+      } else {
+        lines.push(PAD_MARKER);
+        realAt.push(0);
+      }
+    }
+    // 行号覆盖不到的行（文件末尾换行产生的空行等）也要保留在编辑器里，
+    // 否则读取编辑器文本时会丢失它们，导致刚打开就显示“未保存”。
+    while (maxNo < realLines.length) {
+      maxNo += 1;
+      lines.push(realLines[maxNo - 1]);
+      realAt.push(maxNo);
+      indexByReal.set(maxNo, lines.length);
+    }
+    if (lines.length === 0) {
+      lines.push('');
+      realAt.push(1);
+      indexByReal.set(1, 1);
+    }
+    pad.fill(lines, realAt, indexByReal);
+    return pad;
+  }
+
+  /** 从编辑器实际文本反推补齐行模型：整行等于占位符的行视为预留空位。 */
+  private padFromRawText(raw: string): EditorPad {
+    const pad: EditorPad = new EditorPad();
+    const lines: Array<string> = this.splitBufferLines(raw);
+    const realAt: Array<number> = [];
+    const indexByReal: Map<number, number> = new Map<number, number>();
+    let realNo: number = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i] === PAD_MARKER) {
+        realAt.push(0);
+      } else {
+        realNo += 1;
+        realAt.push(realNo);
+        indexByReal.set(realNo, i + 1);
+      }
+    }
+    pad.fill(lines, realAt, indexByReal);
+    return pad;
+  }
+
+  /** 剔除编辑器文本里的占位行，还原真实缓冲区内容。 */
+  private stripPadText(raw: string): string {
+    const lines: Array<string> = this.splitBufferLines(raw);
+    const kept: Array<string> = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i] === PAD_MARKER) {
+        continue;
+      }
+      let line: string = lines[i];
+      while (line.length > 0 && line.startsWith(PAD_MARKER)) {
+        line = line.substring(PAD_MARKER.length);
+      }
+      kept.push(line);
+    }
+    return kept.length === 0 ? '' : kept.join('\n');
+  }
+
+  /** 真实行号在补齐行序列中的位置（1 基），找不到返回 0。 */
+  private padIndexOfRealLine(side: number, realNo: number): number {
+    if (realNo <= 0) {
+      return 0;
+    }
+    const pad: EditorPad = this.padForSide(side);
+    const idx: number | undefined = pad.indexByReal.get(realNo);
+    return idx === undefined ? 0 : idx;
+  }
+
+  /** 补齐行位置（1 基）对应的真实行号；占位行取紧邻其上的真实行。 */
+  private realLineAtPaddedIndex(side: number, padIndex: number): number {
+    const pad: EditorPad = this.padForSide(side);
+    if (pad.count === 0) {
+      return 1;
+    }
+    for (let i = Math.min(padIndex, pad.count); i >= 1; i--) {
+      if (pad.realAt[i - 1] > 0) {
+        return pad.realAt[i - 1];
+      }
+    }
+    for (let i = 1; i <= pad.count; i++) {
+      if (pad.realAt[i - 1] > 0) {
+        return pad.realAt[i - 1];
+      }
+    }
+    return 1;
+  }
+
   private lineStartsForSide(side: number): Array<number> {
-    return side === 0 ? this.leftLineStarts : this.rightLineStarts;
+    return this.padForSide(side).starts;
   }
 
   private lineNoAtOffset(side: number, offset: number): number {
@@ -556,40 +782,47 @@ export struct DiffView {
   }
 
   private editorContentHeight(side: number): number {
-    return this.bufferLineCount(side) * this.lineHeightPx() + 36;
+    // 实测渲染高度优先；还没测到时先用估算值撑住首帧布局。
+    const height: number = this.editorRenderHeightForSide(side);
+    if (height > 0) {
+      return height;
+    }
+    return this.padForSide(side).count * this.lineHeightPx() + 36;
   }
 
   private editorLineNoWidth(side: number): number {
-    const digits: number = Math.max(1, this.bufferLineCount(side).toString().length);
+    const digits: number = Math.max(1, this.padForSide(side).count.toString().length);
     const charWidth: number = Math.max(4, this.gutterFontSize() * 0.62);
     return Math.max(this.gutterWidth(), Math.ceil(digits * charWidth) + 12);
   }
 
   private editorContentWidthForPane(side: number, paneWidth: number): number {
-    const maxCells: number = side === 0 ? this.leftBufferMaxCells : this.rightBufferMaxCells;
+    const maxCells: number = this.padForSide(side).maxCells;
     const viewport: number = Math.max(120, paneWidth - this.editorLineNoWidth(side) - 8);
     const content: number = maxCells * this.diffFontSize + 56;
-    return Math.max(viewport, Math.min(content, 24000));
+    return Math.max(viewport, Math.min(content, 50000));
   }
 
   private editorLineNumbers(side: number): string {
-    const count: number = this.bufferLineCount(side);
-    const cachedCount: number = side === 0 ? this.leftLineNoCacheCount : this.rightLineNoCacheCount;
-    if (cachedCount === count) {
+    const pad: EditorPad = this.padForSide(side);
+    const cachedVersion: number = side === 0 ?
+      this.leftLineNoCacheVersion : this.rightLineNoCacheVersion;
+    if (cachedVersion === pad.version) {
       return side === 0 ? this.leftLineNoCacheText : this.rightLineNoCacheText;
     }
     let text: string = '';
-    for (let i = 1; i <= count; i++) {
-      text += i.toString();
-      if (i < count) {
+    for (let i = 0; i < pad.count; i++) {
+      const real: number = pad.realAt[i];
+      text += real > 0 ? real.toString() : ' ';
+      if (i < pad.count - 1) {
         text += '\n';
       }
     }
     if (side === 0) {
-      this.leftLineNoCacheCount = count;
+      this.leftLineNoCacheVersion = pad.version;
       this.leftLineNoCacheText = text;
     } else {
-      this.rightLineNoCacheCount = count;
+      this.rightLineNoCacheVersion = pad.version;
       this.rightLineNoCacheText = text;
     }
     return text;
@@ -618,10 +851,11 @@ export struct DiffView {
 
   private initAppliedTypes(side: number): void {
     // 填充时已按行类型写入 span，随后由 applyEditorStyles 只更新发生变化的差异行。
+    // 占位行用 -1 标记：样式上等同相同行，但和真实内容行区分开。
     const lines: Array<EditorLineStyle> = this.buildEditorLines(side);
     const types: Array<number> = [];
     for (let i = 0; i < lines.length; i++) {
-      types.push(DiffRowType.Equal);
+      types.push(lines[i].placeholder ? -1 : DiffRowType.Equal);
     }
     if (side === 0) {
       this.leftAppliedTypes = types;
@@ -637,25 +871,27 @@ export struct DiffView {
     }
     this.setFillInFlightForSide(side, true);
     const controller: RichEditorController = this.controllerForSide(side);
+    // 先按差异行补齐占位空位，行号栏、内容宽度、样式都以补齐后的行模型为准。
+    const pad: EditorPad = this.buildPadFromRows(side);
+    this.setPadForSide(side, pad);
     try {
       controller.deleteSpans();
       controller.setCaretOffset(0);
     } catch (e) {
       // 首次打开时没有内容可删除。
     }
-    const lines: Array<string> = this.bufferLines(side);
     const styles: Array<EditorLineStyle> = this.buildEditorLines(side);
     try {
       // 每行先作为一个普通文本 span 写入，减少大文件打开时的 addTextSpan 次数；
       // 差异背景和词级加粗随后通过 updateSpanStyle 增量应用。
-      for (let i = 0; i < lines.length; i++) {
+      for (let i = 0; i < pad.count; i++) {
         const lineStyle: EditorLineStyle = styles[i];
-        if (lines[i].length > 0) {
-          controller.addTextSpan(lines[i], {
+        if (pad.lines[i].length > 0) {
+          controller.addTextSpan(pad.lines[i], {
             style: this.editorTextStyle(side, lineStyle.type, false)
           });
         }
-        if (i < lines.length - 1) {
+        if (i < pad.count - 1) {
           controller.addTextSpan('\n', {
             style: this.editorTextStyle(side, lineStyle.type, false)
           });
@@ -664,10 +900,10 @@ export struct DiffView {
       this.setEditorReadyForSide(side, true);
       this.initAppliedTypes(side);
       this.setStylesFullRefresh(side, false);
-      const caret: number = Math.min(this.caretOffsetForSide(side), this.bufferForSide(side).length);
+      const caret: number = Math.min(this.caretOffsetForSide(side), pad.totalLength);
       controller.setCaretOffset(caret);
       if (side === this.focusedSide) {
-        this.editorLine = this.lineNoAtOffset(side, caret);
+        this.editorLine = this.realLineAtPaddedIndex(side, this.lineNoAtOffset(side, caret));
       }
       this.applyEditorStyles(side);
     } catch (e) {
@@ -693,6 +929,209 @@ export struct DiffView {
     return side === 0 ? this.leftEditorViewportHeight : this.rightEditorViewportHeight;
   }
 
+  private hScrollerForSide(side: number): Scroller {
+    return side === 0 ? this.leftHEditorScroller : this.rightHEditorScroller;
+  }
+
+  private hViewportForSide(side: number): number {
+    return side === 0 ? this.leftHViewport : this.rightHViewport;
+  }
+
+  private setHViewportForSide(side: number, width: number): void {
+    if (side === 0) {
+      this.leftHViewport = width;
+    } else {
+      this.rightHViewport = width;
+    }
+  }
+
+  private hOffsetForSide(side: number): number {
+    return side === 0 ? this.leftHOffset : this.rightHOffset;
+  }
+
+  private setHOffsetForSide(side: number, offset: number): void {
+    if (side === 0) {
+      this.leftHOffset = offset;
+    } else {
+      this.rightHOffset = offset;
+    }
+  }
+
+  private syncHOffset(side: number): void {
+    let offset: number = 0;
+    try {
+      offset = this.hScrollerForSide(side).currentOffset().xOffset;
+    } catch (e) {
+      // 滚动器尚未绑定组件时忽略。
+      return;
+    }
+    this.setHOffsetForSide(side, offset);
+    this.syncOtherHScroll(side, offset);
+  }
+
+  /** 横向滚动联动：一侧滑动，另一侧跟到相同偏移（各自夹到自己的可滚动范围）。 */
+  private syncOtherHScroll(side: number, offset: number): void {
+    if (!this.isEditLayout() || this.disposed) {
+      return;
+    }
+    const other: number = side === 0 ? 1 : 0;
+    if (!this.canEditSide(other) || !this.editorReadyForSide(other)) {
+      return;
+    }
+    // 这一侧刚被我们程序化滚动过，本次事件是自己造成的，直接丢弃。
+    if (this.hScrollRelaySide === side) {
+      this.hScrollRelaySide = -1;
+      return;
+    }
+    let target: number = offset;
+    const range: number = this.hScrollRange(other);
+    if (target > range) {
+      target = range;
+    }
+    if (target < 0) {
+      target = 0;
+    }
+    // 目标偏移没变就不动对方，也不留“回声”标记，避免误吞用户下一次滚动。
+    if (Math.abs(target - this.hOffsetForSide(other)) < 1) {
+      return;
+    }
+    this.hScrollRelaySide = other;
+    try {
+      this.hScrollerForSide(other).scrollTo({ xOffset: target, yOffset: 0, animation: false });
+    } catch (e) {
+      this.hScrollRelaySide = -1;
+      return;
+    }
+    this.setHOffsetForSide(other, target);
+  }
+
+  /** 生成 8x8 的斜线底纹贴图：透明底 + 一条 45° 斜线，配合 ImageRepeat.XY 平铺。 */
+  private ensureHatchTile(): void {
+    if (this.hatchTile !== undefined) {
+      return;
+    }
+    const size: number = 8;
+    const buffer: ArrayBuffer = new ArrayBuffer(size * size * 4);
+    const pixels: Uint8Array = new Uint8Array(buffer);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const index: number = (y * size + x) * 4;
+        if ((x + y) % size === 0) {
+          pixels[index] = 0x3C;
+          pixels[index + 1] = 0x3C;
+          pixels[index + 2] = 0x40;
+          pixels[index + 3] = 0xFF;
+        }
+      }
+    }
+    const options: image.InitializationOptions = {
+      size: { width: size, height: size },
+      pixelFormat: image.PixelMapFormat.RGBA_8888,
+      alphaType: image.AlphaType.PREMUL
+    };
+    image.createPixelMap(buffer, options).then((tile: image.PixelMap) => {
+      if (this.disposed) {
+        tile.release();
+        return;
+      }
+      this.hatchTile = tile;
+    }).catch(() => {
+      // 贴图生成失败时预留空位退化为空白，不影响功能。
+    });
+  }
+
+  /** 一侧编辑器里连续的预留空位区域，合并成一个个矩形，逐个铺斜线底纹。 */
+  private placeholderRuns(side: number): Array<PlaceholderRun> {
+    const runs: Array<PlaceholderRun> = [];
+    const pad: EditorPad = this.padForSide(side);
+    const lineHeight: number = this.editorAdvance(side);
+    let start: number = -1;
+    for (let i = 0; i < pad.count; i++) {
+      const placeholder: boolean = pad.realAt[i] === 0;
+      if (placeholder && start < 0) {
+        start = i;
+      }
+      if (start >= 0 && (!placeholder || i === pad.count - 1)) {
+        const end: number = placeholder ? pad.count : i;
+        const run: PlaceholderRun = new PlaceholderRun();
+        run.top = start * lineHeight + this.editorTextTopInset();
+        run.height = (end - start) * lineHeight;
+        if (run.height > 0) {
+          runs.push(run);
+        }
+        start = -1;
+      }
+    }
+    return runs;
+  }
+
+  /** 编辑器内容比可视区宽时才在面板底部显示可拖动的横向滑动条。 */
+  private hThumbVisible(side: number): boolean {
+    const viewport: number = this.hViewportForSide(side);
+    if (viewport <= 0) {
+      return false;
+    }
+    const content: number = this.editorContentWidthForPane(side, this.editorPaneWidth());
+    return content > viewport + 1;
+  }
+
+  private hScrollRange(side: number): number {
+    const range: number =
+      this.editorContentWidthForPane(side, this.editorPaneWidth()) - this.hViewportForSide(side);
+    return range > 0 ? range : 0;
+  }
+
+  private hThumbWidth(side: number): number {
+    const viewport: number = this.hViewportForSide(side);
+    const content: number = this.editorContentWidthForPane(side, this.editorPaneWidth());
+    if (viewport <= 0 || content <= viewport) {
+      return 0;
+    }
+    return Math.max(28, viewport * viewport / content);
+  }
+
+  private hThumbOffset(side: number): number {
+    const range: number = this.hScrollRange(side);
+    if (range <= 0) {
+      return 0;
+    }
+    const viewport: number = this.hViewportForSide(side);
+    const trackUsable: number = Math.max(1, viewport - 16 - this.hThumbWidth(side));
+    const progress: number = Math.max(0, Math.min(1, this.hOffsetForSide(side) / range));
+    return progress * trackUsable;
+  }
+
+  private beginHDrag(side: number): void {
+    if (side === 0) {
+      this.leftHDragBase = this.leftHOffset;
+    } else {
+      this.rightHDragBase = this.rightHOffset;
+    }
+  }
+
+  private updateHDrag(side: number, dx: number): void {
+    const range: number = this.hScrollRange(side);
+    if (range <= 0) {
+      return;
+    }
+    const viewport: number = this.hViewportForSide(side);
+    const trackUsable: number = Math.max(1, viewport - 16 - this.hThumbWidth(side));
+    const base: number = side === 0 ? this.leftHDragBase : this.rightHDragBase;
+    let target: number = base + dx * range / trackUsable;
+    if (target < 0) {
+      target = 0;
+    }
+    if (target > range) {
+      target = range;
+    }
+    try {
+      this.hScrollerForSide(side).scrollTo({ xOffset: target, yOffset: 0, animation: false });
+    } catch (e) {
+      // 滚动器尚未绑定组件时忽略。
+    }
+    this.setHOffsetForSide(side, target);
+  }
+
   /**
    * 本侧可以滚动的最大垂直偏移。较短的一侧到顶后不能再被同步拉动，
    * 目标偏移必须先夹到这个范围内，否则对方会一直把我们拽回去。
@@ -703,47 +1142,71 @@ export struct DiffView {
   }
 
   private scrollEditorToLine(side: number, lineNo: number): void {
-    let y: number = Math.max(0, (lineNo - 1) * this.lineHeightPx() - this.lineHeightPx() * 2);
+    let y: number = Math.max(0,
+      (lineNo - 1) * this.editorAdvance(side) - this.editorAdvance(side) * 2);
     const maxY: number = this.maxScrollY(side);
     if (y > maxY) {
       y = maxY;
     }
-    this.rememberSyncedOffset(side, y);
-    this.scrollRelaySide = side;
+    this.markProgrammaticScroll(side, y);
     this.alignMergeScroller(y);
     try {
       this.scrollerForSide(side).scrollTo({ xOffset: 0, yOffset: y, animation: false });
     } catch (e) {
-      this.scrollRelaySide = -1;
+      // 滚动器尚未绑定组件时忽略；已留的记录到期自动作废，不会误吃后续事件。
     }
   }
 
-  private rememberSyncedOffset(side: number, offset: number): void {
+  private scrollMarksForSide(side: number): Array<ScrollEchoMark> {
+    return side === 0 ? this.leftScrollMarks : this.rightScrollMarks;
+  }
+
+  /** 记录一次程序化滚动目标，滚动事件命中近期任一目标（2px 内）即判定为我们自己触发的回声。 */
+  private markProgrammaticScroll(side: number, y: number): void {
+    const marks: Array<ScrollEchoMark> = this.scrollMarksForSide(side);
+    const now: number = Date.now();
+    const kept: Array<ScrollEchoMark> = [];
+    for (let i = 0; i < marks.length; i++) {
+      if (now - marks[i].at < 600) {
+        kept.push(marks[i]);
+      }
+    }
+    const mark: ScrollEchoMark = new ScrollEchoMark();
+    mark.y = y;
+    mark.at = now;
+    kept.push(mark);
+    while (kept.length > 16) {
+      kept.shift();
+    }
     if (side === 0) {
-      this.leftSyncedOffset = offset;
+      this.leftScrollMarks = kept;
     } else {
-      this.rightSyncedOffset = offset;
+      this.rightScrollMarks = kept;
     }
   }
 
-  private syncedOffsetForSide(side: number): number {
-    return side === 0 ? this.leftSyncedOffset : this.rightSyncedOffset;
+  private isProgrammaticEcho(side: number, y: number): boolean {
+    const marks: Array<ScrollEchoMark> = this.scrollMarksForSide(side);
+    const now: number = Date.now();
+    for (let i = marks.length - 1; i >= 0; i--) {
+      if (now - marks[i].at >= 600) {
+        break;
+      }
+      if (Math.abs(marks[i].y - y) < 2) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
-   * 两侧编辑器的垂直滚动联动：按行号换算目标偏移，行数不同时也不会错位。
-   * 注意 onDidScroll（替代已废弃的 onScroll）回调只给出本次滚动的增量，
-   * 且各滚动组件的回调参数个数不一致（Scroll 回调 x/y 两个偏移，通用滚动组件只回调一个），
-   * 这里完全不使用它，统一从 Scroller.currentOffset() 读真实偏移；
-   * 否则一旦把增量当绝对位置，目标行永远算成第 1 行，两边都会被拽回顶部、无法下滑。
+   * 两侧编辑器的垂直滚动联动。
+   * 两侧编辑器按差异行补齐后逐行对齐、行距一致，直接同步偏移量就是精确对齐；
+   * 不能按行号取整——取整会让两侧停在相差最多一行的位置（底纹对不上对侧内容），
+   * 拖动“被取整”的一侧时前一段位移还会被当作回声忽略、之后另一侧再整行跳动。
    */
   private onEditorScroll(side: number): void {
     if (!this.isEditLayout() || this.syncing || this.disposed) {
-      return;
-    }
-    // 这一侧刚被我们程序化滚动过，本次事件是自己造成的，直接丢弃。
-    if (this.scrollRelaySide === side) {
-      this.scrollRelaySide = -1;
       return;
     }
     let y: number = 0;
@@ -752,9 +1215,11 @@ export struct DiffView {
     } catch (e) {
       return;
     }
-    const lineHeight: number = this.lineHeightPx();
-    const expected: number = this.syncedOffsetForSide(side);
-    if (expected >= 0 && Math.abs(y - expected) < Math.max(2, lineHeight)) {
+    // 命中近期的任一程序化滚动目标（2px 内）即为我们自己触发的回声，忽略。
+    // 保留全部近期目标而不是只比最新值：快速拖动时发给对方的多个 scrollTo 会在
+    // 飞行中被顶替，旧回声晚到时对不上最新值，会被误判成用户滑动，
+    // 引发两侧互相回拉，表现为偶发的不同步。
+    if (this.isProgrammaticEcho(side, y)) {
       return;
     }
     this.alignMergeScroller(y);
@@ -762,27 +1227,35 @@ export struct DiffView {
     if (!this.canEditSide(other)) {
       return;
     }
-    const line: number = Math.floor(y / lineHeight) + 1;
     // 目标偏移夹到对方可滚动范围内：较短的一侧到底后不再把较长的一侧拽回来。
-    let targetY: number = Math.max(0, (line - 1) * lineHeight);
+    let targetY: number = y > 0 ? y : 0;
     const maxY: number = this.maxScrollY(other);
     if (targetY > maxY) {
       targetY = maxY;
     }
-    this.rememberSyncedOffset(other, targetY);
-    this.scrollRelaySide = other;
+    // 对方已经在目标位置就不动它，跳过无意义的 scrollTo。
+    let otherY: number = 0;
+    try {
+      otherY = this.scrollerForSide(other).currentOffset().yOffset;
+    } catch (e) {
+      return;
+    }
+    if (Math.abs(otherY - targetY) < 0.5) {
+      return;
+    }
+    this.markProgrammaticScroll(other, targetY);
     try {
       this.scrollerForSide(other).scrollTo({ xOffset: 0, yOffset: targetY, animation: false });
     } catch (e) {
-      this.scrollRelaySide = -1;
+      // 滚动器尚未绑定组件时忽略；已留的记录到期自动作废。
     }
   }
 
   private ensureEditorCaretVisible(side: number, lineNo: number): void {
     try {
       const top: number = this.scrollerForSide(side).currentOffset().yOffset;
-      const lineY: number = (lineNo - 1) * this.lineHeightPx();
-      if (lineY < top || lineY + this.lineHeightPx() * 2 > top + this.viewportHeightForSide(side)) {
+      const lineY: number = (lineNo - 1) * this.editorAdvance(side);
+      if (lineY < top || lineY + this.editorAdvance(side) * 2 > top + this.viewportHeightForSide(side)) {
         this.scrollEditorToLine(side, lineNo);
         // 光标所在位置也要让另一侧可见，保持两边对照在同一条线上。
         const other: number = side === 0 ? 1 : 0;
@@ -807,9 +1280,9 @@ export struct DiffView {
     if (!this.isEditLayout()) {
       return;
     }
-    // 内容整份替换后，旧的滚动目标偏移和选区行号都不再对应新内容。
-    this.leftSyncedOffset = -1;
-    this.rightSyncedOffset = -1;
+    // 内容整份替换后，旧的滚动目标记录和选区行号都不再对应新内容。
+    this.leftScrollMarks = [];
+    this.rightScrollMarks = [];
     this.leftSelStartLine = 0;
     this.leftSelEndLine = 0;
     this.rightSelStartLine = 0;
@@ -842,7 +1315,12 @@ export struct DiffView {
     if (!this.editorReadyForSide(side)) {
       return;
     }
-    const text: string = this.readEditorText(side);
+    const raw: string = this.readEditorText(side);
+    if (raw === this.padForSide(side).text) {
+      return;
+    }
+    this.updatePadFromEditor(side, raw);
+    const text: string = this.stripPadText(raw);
     if (text === this.bufferForSide(side)) {
       return;
     }
@@ -855,7 +1333,12 @@ export struct DiffView {
       !this.editorReadyForSide(side)) {
       return;
     }
-    const text: string = this.readEditorText(side);
+    const raw: string = this.readEditorText(side);
+    if (raw === this.padForSide(side).text) {
+      return;
+    }
+    this.updatePadFromEditor(side, raw);
+    const text: string = this.stripPadText(raw);
     if (text === this.bufferForSide(side)) {
       return;
     }
@@ -875,14 +1358,16 @@ export struct DiffView {
     const endOffset: number = range.end !== undefined ? range.end : offset;
     const lowLine: number = this.lineNoAtOffset(side, Math.min(offset, endOffset));
     const highLine: number = this.lineNoAtOffset(side, Math.max(offset, endOffset));
+    const lowReal: number = this.realLineAtPaddedIndex(side, lowLine);
+    const highReal: number = this.realLineAtPaddedIndex(side, highLine);
     const hasSelection: boolean = offset !== endOffset;
     if (side === 0) {
-      this.leftSelStartLine = lowLine;
-      this.leftSelEndLine = highLine;
+      this.leftSelStartLine = lowReal;
+      this.leftSelEndLine = highReal;
       this.leftSelActive = hasSelection;
     } else {
-      this.rightSelStartLine = lowLine;
-      this.rightSelEndLine = highLine;
+      this.rightSelStartLine = lowReal;
+      this.rightSelEndLine = highReal;
       this.rightSelActive = hasSelection;
     }
     if (this.focusedSide !== side) {
@@ -890,11 +1375,12 @@ export struct DiffView {
     }
     this.setCaretOffsetForSide(side, offset);
     const lineNo: number = this.lineNoAtOffset(side, offset);
-    if (lineNo !== this.editorLine) {
-      this.editorLine = lineNo;
+    const realLine: number = this.realLineAtPaddedIndex(side, lineNo);
+    if (realLine !== this.editorLine) {
+      this.editorLine = realLine;
     }
     // Ctrl+A 全选时不要为了露出光标把两侧滚回第一行，保持当前视图位置。
-    const fullSelection: boolean = lowLine <= 1 && highLine >= this.bufferLineCount(side);
+    const fullSelection: boolean = lowReal <= 1 && highReal >= this.bufferLineCount(side);
     if (!fullSelection) {
       this.ensureEditorCaretVisible(side, lineNo);
     }
@@ -908,8 +1394,8 @@ export struct DiffView {
     if (!this.editorReadyForSide(side)) {
       return;
     }
-    const text: string = this.bufferForSide(side);
-    if (text.length === 0) {
+    const pad: EditorPad = this.padForSide(side);
+    if (pad.totalLength === 0) {
       return;
     }
     if (side === 0) {
@@ -922,7 +1408,7 @@ export struct DiffView {
       this.rightSelActive = true;
     }
     try {
-      this.controllerForSide(side).setSelection(0, text.length);
+      this.controllerForSide(side).setSelection(0, pad.totalLength);
     } catch (e) {
       // 编辑器尚未就绪时忽略。
     }
@@ -956,7 +1442,54 @@ export struct DiffView {
     }
   }
 
+  /** 重新比较前先把两侧编辑器的最新文本收进来，避免定时器间隙里的输入丢失。 */
+  private syncLatestEditorText(): void {
+    if (this.syncing || this.disposed) {
+      return;
+    }
+    for (let side = 0; side <= 1; side++) {
+      if (!this.editorReadyForSide(side) || this.fillInFlightForSide(side)) {
+        continue;
+      }
+      const raw: string = this.readEditorText(side);
+      if (raw === this.padForSide(side).text) {
+        continue;
+      }
+      this.updatePadFromEditor(side, raw);
+      const text: string = this.stripPadText(raw);
+      if (text !== this.bufferForSide(side)) {
+        this.setBufferForSide(side, text);
+        this.updateSideDirty(side);
+      }
+    }
+  }
+
+  /** 比较后差异结构变了（占位空位挪了位置或数量变了）的侧要重填编辑器。 */
+  private repairEditorPads(): void {
+    for (let side = 0; side <= 1; side++) {
+      if (!this.editorReadyForSide(side) || this.fillInFlightForSide(side) ||
+        !this.canEditSide(side)) {
+        continue;
+      }
+      const candidate: EditorPad = this.buildPadFromRows(side);
+      if (candidate.text !== this.padForSide(side).text) {
+        this.fillEditor(side);
+      }
+    }
+  }
+
+  /** 编辑器尚未就绪的侧按差异行先建补齐行模型，首屏行号栏和内容高度直接正确。 */
+  private rebuildPadsFromRows(): void {
+    for (let side = 0; side <= 1; side++) {
+      if (this.canEditSide(side) && !this.editorReadyForSide(side) &&
+        !this.fillInFlightForSide(side)) {
+        this.setPadForSide(side, this.buildPadFromRows(side));
+      }
+    }
+  }
+
   private refreshEditorDiff(applyStyles: boolean): void {
+    this.syncLatestEditorText();
     const result: DiffRowsResult = TextDiffEngine.compare(this.leftBuffer, this.rightBuffer);
     const next: FileDiff = this.session.clone();
     next.rows = result.rows;
@@ -974,6 +1507,7 @@ export struct DiffView {
       this.currentChange = Math.min(Math.max(1, this.currentChange), this.changeRowIndexes.length);
     }
     if (applyStyles) {
+      this.repairEditorPads();
       // 编辑会同时改变两侧的行类型（如修改行变成相同行），两侧样式都要刷新。
       this.applyEditorStyles(0);
       this.applyEditorStyles(1);
@@ -994,7 +1528,7 @@ export struct DiffView {
     const controller: RichEditorController = this.controllerForSide(side);
     const lines: Array<EditorLineStyle> = this.buildEditorLines(side);
     const starts: Array<number> = this.lineStartsForSide(side);
-    const texts: Array<string> = this.bufferLines(side);
+    const texts: Array<string> = this.padForSide(side).lines;
     const fullRefresh: boolean = this.stylesNeedFullRefresh(side);
     const applied: Array<number> = side === 0 ? this.leftAppliedTypes : this.rightAppliedTypes;
     while (applied.length < lines.length) {
@@ -1004,9 +1538,11 @@ export struct DiffView {
       applied.splice(lines.length, applied.length - lines.length);
     }
     for (let i = 0; i < lines.length; i++) {
-      const current: DiffRowType = lines[i].type;
-      const previous: DiffRowType = applied[i];
-      if (!fullRefresh && current === DiffRowType.Equal && previous === DiffRowType.Equal) {
+      // 占位行样式等同相同行，但用 -1 与真实相同行区分，行性质变化时能被识别。
+      const kind: number = lines[i].placeholder ? -1 : lines[i].type;
+      const current: DiffRowType = lines[i].placeholder ? DiffRowType.Equal : lines[i].type;
+      const previous: number = applied[i];
+      if (!fullRefresh && kind === previous && current === DiffRowType.Equal) {
         continue;
       }
       const start: number = starts[i];
@@ -1040,7 +1576,7 @@ export struct DiffView {
           textStyle: this.editorTextStyle(side, current, false)
         });
       }
-      applied[i] = current;
+      applied[i] = kind;
     }
     if (fullRefresh) {
       this.setStylesFullRefresh(side, false);
@@ -1411,9 +1947,12 @@ export struct DiffView {
     if (this.syncing || !this.canEditSide(side)) {
       return;
     }
-    const starts: Array<number> = this.lineStartsForSide(side);
     const line: number = Math.max(1, Math.min(lineNo, this.bufferLineCount(side)));
-    const offset: number = line <= starts.length ? starts[line - 1] : this.bufferForSide(side).length;
+    // 编辑器里带有占位空位，滚动和定位都按补齐后的行位置换算。
+    const padIndex: number = this.padIndexOfRealLine(side, line);
+    const starts: Array<number> = this.lineStartsForSide(side);
+    const offset: number = padIndex >= 1 && padIndex <= starts.length ?
+      starts[padIndex - 1] : this.padForSide(side).totalLength;
     this.setCaretOffsetForSide(side, offset);
     this.focusedSide = side;
     this.editorLine = line;
@@ -1423,9 +1962,9 @@ export struct DiffView {
       this.viewMode = 0;
       this.rebuild();
     } else {
-      this.scrollEditorToLine(side, line);
+      this.scrollEditorToLine(side, padIndex > 0 ? padIndex : line);
     }
-    this.scheduleEditorFocus(side, line);
+    this.scheduleEditorFocus(side, padIndex > 0 ? padIndex : line);
   }
 
   private handleUnifiedTextClick(row: UnifiedRow, index: number, event?: ClickEvent): void {
@@ -1768,8 +2307,8 @@ export struct DiffView {
     this.editorLine = 1;
     this.leftCaretOffset = 0;
     this.rightCaretOffset = 0;
-    this.leftSyncedOffset = -1;
-    this.rightSyncedOffset = -1;
+    this.leftScrollMarks = [];
+    this.rightScrollMarks = [];
     this.leftSelStartLine = 0;
     this.leftSelEndLine = 0;
     this.rightSelStartLine = 0;
@@ -1780,6 +2319,23 @@ export struct DiffView {
     this.rightEditorReady = false;
     this.leftFillInFlight = false;
     this.rightFillInFlight = false;
+    this.leftPad = new EditorPad();
+    this.rightPad = new EditorPad();
+    this.padVersion = 0;
+    this.leftLineNoCacheVersion = -1;
+    this.leftLineNoCacheText = '';
+    this.rightLineNoCacheVersion = -1;
+    this.rightLineNoCacheText = '';
+    this.leftHViewport = 0;
+    this.rightHViewport = 0;
+    this.leftHOffset = 0;
+    this.rightHOffset = 0;
+    this.leftHDragBase = 0;
+    this.rightHDragBase = 0;
+    this.hScrollRelaySide = -1;
+    this.hatchTile = undefined;
+    this.listViewportWidth = 0;
+    this.listMaxCells = 0;
     this.pendingFileCopy = 0;
     this.clearEditorFocusTimer();
     const clamped: number = FontSettings.clamp(this.diffFontSize);
@@ -1800,6 +2356,7 @@ export struct DiffView {
     }
     this.buffersLoaded = false;
     this.ensureBuffersLoaded();
+    this.ensureHatchTile();
     // 空白对比打开后就是要输入内容，手机上也不要停在只读的统一视图。
     if (this.isBlankPair()) {
       this.viewMode = 0;
@@ -1816,6 +2373,10 @@ export struct DiffView {
     this.clearEditorDiffTimer();
     this.leftEditorReady = false;
     this.rightEditorReady = false;
+    if (this.hatchTile !== undefined) {
+      this.hatchTile.release();
+      this.hatchTile = undefined;
+    }
     AppStorage.setOrCreate('diffEditSaving', false);
     this.binarySource.dispose();
   }
@@ -1847,6 +2408,8 @@ export struct DiffView {
       this.changeRowIndexes = TextDiffEngine.changeIndexes(this.session.rows);
       this.updateChangeMarks();
       this.currentChange = this.changeRowIndexes.length > 0 ? 1 : 0;
+      // 编辑器还没挂载好时也先把补齐行模型建出来，行号栏和高度第一次渲染就是对的。
+      this.rebuildPadsFromRows();
       return;
     }
     this.binarySource.dispose();
@@ -1865,6 +2428,8 @@ export struct DiffView {
       this.unifiedRows = [];
       this.changeRowIndexes = TextDiffEngine.changeIndexes(rows);
     }
+    // 关闭自动换行时列表按最长行横向展开，这里先量出最长行宽度。
+    this.recomputeListMaxCells();
     this.updateChangeMarks();
     this.currentChange = this.changeRowIndexes.length > 0 ? 1 : 0;
     if (focusIndex > 0 && this.changeRowIndexes.length > 0) {
@@ -1910,8 +2475,10 @@ export struct DiffView {
   }
 
   /**
-   * 把两侧编辑器同时滚到指定差异块附近。两侧行号可能不同（新增/删除块），
-   * 所以左右分别按自己的行号定位，而不是共用同一个像素偏移。
+   * 把两侧编辑器同时滚到指定差异块附近。两侧编辑器按差异行补齐后逐行对齐，
+   * 同一个差异块在两侧补齐行序列中的位置相同，因此按行位置同时滚动两侧；
+   * 不能各自按本侧行号定位——纯新增块 leftNo 为 0、纯删除块 rightNo 为 0，
+   * 行号为 0 的一侧会完全不滚，表现为“点击下一个差异时只有一边滑动”。
    */
   private scrollEditorsToChange(changeIndex: number): void {
     if (changeIndex < 0 || changeIndex >= this.changeRowIndexes.length) {
@@ -1922,19 +2489,23 @@ export struct DiffView {
       return;
     }
     const row: DiffRow = this.session.rows[rowIndex];
-    if (this.canEditSide(0) && row.leftNo > 0) {
-      this.scrollEditorToLine(0, row.leftNo);
-    }
-    if (this.canEditSide(1) && row.rightNo > 0) {
-      this.scrollEditorToLine(1, row.rightNo);
+    const padIndex: number = this.padIndexForRow(rowIndex);
+    if (padIndex > 0) {
+      if (this.canEditSide(0)) {
+        this.scrollEditorToLine(0, padIndex);
+      }
+      if (this.canEditSide(1)) {
+        this.scrollEditorToLine(1, padIndex);
+      }
     }
     // 把光标移到当前侧该块的首行，随后点中间箭头合并的就是刚跳到的这一块。
     const side: number = this.editFocusSide();
     const lineNo: number = side === 0 ? row.leftNo : row.rightNo;
     if (lineNo > 0 && this.canEditSide(side) && this.editorReadyForSide(side)) {
+      const padIndex: number = this.padIndexOfRealLine(side, lineNo);
       const starts: Array<number> = this.lineStartsForSide(side);
-      const offset: number = lineNo <= starts.length ?
-        starts[lineNo - 1] : this.bufferForSide(side).length;
+      const offset: number = padIndex >= 1 && padIndex <= starts.length ?
+        starts[padIndex - 1] : this.padForSide(side).totalLength;
       this.setCaretOffsetForSide(side, offset);
       this.editorLine = lineNo;
       try {
@@ -1943,6 +2514,18 @@ export struct DiffView {
         // 编辑器尚未就绪时忽略。
       }
     }
+  }
+
+  /** 差异行（session.rows 下标）在补齐行序列中的位置（1 基）；折叠的分隔行不算行。 */
+  private padIndexForRow(rowIndex: number): number {
+    const rows: Array<DiffRow> = this.session.rows;
+    let index: number = 0;
+    for (let i = 0; i <= rowIndex && i < rows.length; i++) {
+      if (rows[i].type !== DiffRowType.Separator) {
+        index += 1;
+      }
+    }
+    return index;
   }
 
   private editFocusSide(): number {
@@ -2071,27 +2654,34 @@ export struct DiffView {
     if (!this.canPatchText() || this.showCenteredMerge()) {
       return slots;
     }
-    const lineHeight: number = this.lineHeightPx();
+    // 两侧行距一致，合并栏取任一侧的实测行距即可。
+    const lineHeight: number = this.editorAdvance(0);
     const anchors: Array<number> = [];
     const ids: Array<number> = [];
     const single: number = this.selectionSlotLine();
     if (single > 0) {
-      anchors.push(single);
-      ids.push(0);
-    } else {
+      // 选区行号是真实行号，编辑器里还要换算成补齐占位后的行位置。
+      const selSide: number = this.activeSelectionSide();
+      const padIndex: number = selSide >= 0 ? this.padIndexOfRealLine(selSide, single) : 0;
+      if (padIndex > 0) {
+        anchors.push(padIndex);
+        ids.push(0);
+      }
+    }
+    if (anchors.length === 0) {
       const rows: Array<DiffRow> = this.session.rows;
-      let prevLeft: number = 0;
+      let rowIndex: number = 0;
       for (let i = 0; i < rows.length; i++) {
-        const row: DiffRow = rows[i];
-        if (row.leftNo > 0) {
-          prevLeft = row.leftNo;
+        if (rows[i].type === DiffRowType.Separator) {
+          continue;
         }
+        rowIndex += 1;
         if (!this.changeStartSet.has(i)) {
           continue;
         }
-        // 纯新增块在左文件里没有行号，锚到它前面最后一个左行号 +1，保证锚点递增。
-        anchors.push(row.leftNo > 0 ? row.leftNo : prevLeft + 1);
-        ids.push(row.id);
+        // 编辑器逐行按差异行补齐，非分隔行序号即箭头所在的行位置。
+        anchors.push(rowIndex);
+        ids.push(rows[i].id);
       }
     }
     // 一个块一组箭头，只占一行：这样箭头永远不会挤进别的块的行。
@@ -2110,7 +2700,7 @@ export struct DiffView {
   /** 中间栏内容总高度：至少和编辑器内容等高，否则滚动到末尾时中间栏会提前停住。 */
   private mergeContentHeight(): number {
     const total: number = Math.max(this.editorContentHeight(0), this.editorContentHeight(1));
-    const flow: number = this.mergeSlots().length * this.lineHeightPx();
+    const flow: number = this.mergeSlots().length * this.editorAdvance(0);
     return Math.max(total, flow);
   }
 
@@ -2814,7 +3404,7 @@ export struct DiffView {
       this.mergeArrowChip(true, rowId)
     }
     .width(this.editorGutterWidth() - 4)
-    .height(this.lineHeightPx())
+    .height(this.editorAdvance(0))
     .justifyContent(FlexAlign.Center)
     .margin({ top: gap })
     .opacity(this.syncing ? 0.5 : 1)
@@ -2825,7 +3415,7 @@ export struct DiffView {
   mergeArrowChip(toRight: boolean, rowId: number) {
     Text(toRight ? '→' : '←')
       .width(15)
-      .height(this.lineHeightPx() - 2)
+      .height(this.editorAdvance(0) - 2)
       .fontSize(Math.max(9, this.diffFontSize - 2))
       .fontWeight(FontWeight.Bold)
       .fontColor(AppTheme.accent)
@@ -2860,50 +3450,114 @@ export struct DiffView {
         .padding({ left: 2 })
         .justifyContent(FlexAlign.Start)
         .backgroundColor(this.focusedSide === side ? AppTheme.bgPanel : AppTheme.bg)
-        Scroll(this.scrollerForSide(side)) {
-          Row() {
-            Column() {
-              Text(this.editorLineNumbers(side))
-                .width('100%')
-                .fontSize(Math.max(9, this.diffFontSize - 2))
-                .fontFamily('monospace')
-                .lineHeight(this.lineHeightPx())
-                .fontColor(AppTheme.gutterText)
-                .textAlign(TextAlign.End)
+        Stack({ alignContent: Alignment.BottomStart }) {
+          Scroll(this.scrollerForSide(side)) {
+            Row() {
+              Column() {
+                Text(this.editorLineNumbers(side))
+                  .width('100%')
+                  .fontSize(Math.max(9, this.diffFontSize - 2))
+                  .fontFamily('monospace')
+                  .lineHeight(`${this.editorAdvance(side)}vp`)
+                  .fontColor(AppTheme.gutterText)
+                  .textAlign(TextAlign.End)
+              }
+              .width(this.editorLineNoWidth(side))
+              .height(this.editorContentHeight(side))
+              .padding({ left: 2, right: 6, top: this.editorTextTopInset(), bottom: 0 })
+              .backgroundColor(AppTheme.gutterBg)
+              .alignItems(HorizontalAlign.End)
+              .justifyContent(FlexAlign.Start)
+              Scroll(this.hScrollerForSide(side)) {
+                Stack() {
+                  this.editorRich(side)
+                  // 预留空位铺斜线底纹（VS Code 风格）并挡住触摸：
+                  // 点不到空位行就放不了光标、选不了内容；滑动仍由外层滚动接管。
+                  ForEach(this.placeholderRuns(side), (run: PlaceholderRun) => {
+                    if (this.hatchTile !== undefined) {
+                      Row() {
+                      }
+                      .width('100%')
+                      .height(run.height)
+                      .margin({ top: run.top })
+                      .backgroundImage(this.hatchTile, ImageRepeat.XY)
+                      .hitTestBehavior(HitTestMode.Block)
+                    } else {
+                      Row() {
+                      }
+                      .width('100%')
+                      .height(run.height)
+                      .margin({ top: run.top })
+                      .backgroundColor(AppTheme.bgPanel)
+                      .hitTestBehavior(HitTestMode.Block)
+                    }
+                  }, (run: PlaceholderRun) => `${run.top}-${run.height}`)
+                 }
+                 // Stack/横向 Scroll 都不设固定高度：跟随自适应的 RichEditor，
+                 // 保证 RichEditor 始终拿到无约束的测量空间，高度如实反映内容。
+                 .width(this.editorContentWidthForPane(side, this.editorPaneWidth()))
+                 .alignContent(Alignment.TopStart)
+               }
+               .scrollable(ScrollDirection.Horizontal)
+               .scrollBar(BarState.Off)
+               .edgeEffect(EdgeEffect.Spring)
+               .layoutWeight(1)
+               .align(Alignment.TopStart)
+              .onDidScroll(() => {
+                this.syncHOffset(side);
+              })
+              .onAreaChange((oldValue: Area, newValue: Area) => {
+                const width: number = Number(newValue.width);
+                if (width > 0) {
+                  this.setHViewportForSide(side, width);
+                }
+              })
             }
-            .width(this.editorLineNoWidth(side))
-            .height(this.editorContentHeight(side))
-            .padding({ left: 2, right: 6, top: 4, bottom: 0 })
-            .backgroundColor(AppTheme.gutterBg)
-            .alignItems(HorizontalAlign.End)
-            .justifyContent(FlexAlign.Start)
-            Scroll() {
-              this.editorRich(side)
-            }
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Auto)
-            .layoutWeight(1)
-            .height(this.editorContentHeight(side))
-            .align(Alignment.TopStart)
+            .width('100%')
+            .alignItems(VerticalAlign.Top)
           }
           .width('100%')
-          .alignItems(VerticalAlign.Top)
+          .height('100%')
+          .scrollable(ScrollDirection.Vertical)
+          .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.Spring)
+          .align(Alignment.TopStart)
+          .onDidScroll(() => {
+            this.onEditorScroll(side);
+          })
+          .onAreaChange((oldValue: Area, newValue: Area) => {
+            const height: number = Number(newValue.height);
+            if (height > 0) {
+              this.setEditorViewportHeight(side, height);
+            }
+          })
+
+          if (this.hThumbVisible(side)) {
+            // 固定在面板底部的横向滑动条：内容横向滚动时系统自带滚动条贴在内容末尾，
+            // 正常阅读位置根本看不到，这里改为始终悬浮在可视区底部、可直接拖动。
+            Row() {
+              Row() {
+              }
+              .width(this.hThumbWidth(side))
+              .height(4)
+              .borderRadius(2)
+              .backgroundColor(AppTheme.textFaint)
+              .opacity(0.9)
+            }
+            .height(14)
+            .justifyContent(FlexAlign.Start)
+            .margin({ left: 8 + this.hThumbOffset(side), right: 8, bottom: 4 })
+            .gesture(PanGesture({ fingers: 1 })
+              .onActionStart(() => {
+                this.beginHDrag(side);
+              })
+              .onActionUpdate((event: GestureEvent) => {
+                this.updateHDrag(side, event.offsetX);
+              }))
+          }
         }
         .width('100%')
         .layoutWeight(1)
-        .scrollable(ScrollDirection.Vertical)
-        .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
-        .align(Alignment.TopStart)
-        .onDidScroll(() => {
-          this.onEditorScroll(side);
-        })
-        .onAreaChange((oldValue: Area, newValue: Area) => {
-          const height: number = Number(newValue.height);
-          if (height > 0) {
-            this.setEditorViewportHeight(side, height);
-          }
-        })
       } else {
         Column() {
           Text(side === 0 ? '左侧文件不可编辑' : '右侧文件不可编辑')
@@ -2925,12 +3579,20 @@ export struct DiffView {
       RichEditor({ controller: this.leftEditorController })
         .id('diffEditorLeft')
         .width(this.editorContentWidthForPane(0, this.editorPaneWidth()))
-        .height(this.editorContentHeight(0))
-        .padding({ left: 6, right: 6, top: 4, bottom: 0 })
+        // 不设固定高度：随内容自适应，RichEditor 不会出现内部滚动，
+        // 也就不会和外面的纵向 Scroll 抢滑动手势（faqs-arkui-667）。
+        // 真实渲染高度由 onAreaChange 读回，作为行号栏高度、底纹定位的依据。
+        .padding({ left: 6, right: 6, top: this.editorTextTopInset(), bottom: 0 })
         .backgroundColor(AppTheme.bg)
         .caretColor(AppTheme.accent)
         .border({ width: 0 })
         .enabled(!this.syncing)
+        .onAreaChange((oldValue: Area, newValue: Area) => {
+          const height: number = Number(newValue.height);
+          if (height > 0 && Math.abs(height - this.editorRenderHeightForSide(0)) >= 0.5) {
+            this.setEditorRenderHeight(0, height);
+          }
+        })
         .onReady(() => {
           this.onEditorReady(0);
         })
@@ -2944,12 +3606,18 @@ export struct DiffView {
       RichEditor({ controller: this.rightEditorController })
         .id('diffEditorRight')
         .width(this.editorContentWidthForPane(1, this.editorPaneWidth()))
-        .height(this.editorContentHeight(1))
-        .padding({ left: 6, right: 6, top: 4, bottom: 0 })
+        // 同左：不设固定高度，自适应内容，避免内部滚动抢手势（faqs-arkui-667）。
+        .padding({ left: 6, right: 6, top: this.editorTextTopInset(), bottom: 0 })
         .backgroundColor(AppTheme.bg)
         .caretColor(AppTheme.accent)
         .border({ width: 0 })
         .enabled(!this.syncing)
+        .onAreaChange((oldValue: Area, newValue: Area) => {
+          const height: number = Number(newValue.height);
+          if (height > 0 && Math.abs(height - this.editorRenderHeightForSide(1)) >= 0.5) {
+            this.setEditorRenderHeight(1, height);
+          }
+        })
         .onReady(() => {
           this.onEditorReady(1);
         })
@@ -3271,42 +3939,109 @@ export struct DiffView {
     .padding(24)
   }
 
-  @Builder
-  diffList() {
-    List({ scroller: this.scroller, space: 0 }) {
-      if (this.viewMode === 0) {
-        ForEach(this.displayRows, (row: DiffRow, index: number) => {
-          ListItem() {
-            this.sideItem(row, index)
-          }
-        }, (row: DiffRow) => row.id.toString())
-      } else {
-        ForEach(this.unifiedRows, (row: UnifiedRow, index: number) => {
-          ListItem() {
-            this.unifiedItem(row, index)
-          }
-        }, (row: UnifiedRow) => row.id.toString())
+  /** 只读差异列表关闭自动换行时的整体宽度：按两侧最长行估算，套横向滚动看完整行。 */
+  private diffListWidth(): number {
+    const viewport: number = this.listViewportWidth > 0 ?
+      this.listViewportWidth : this.viewportWidth;
+    const content: number = this.viewMode === 1 ?
+      this.unifiedGutterWidth() * 2 + this.unifiedSignWidth() +
+        this.listMaxCells * this.diffFontSize + 10 :
+      (this.gutterWidth() + this.sideSignWidth() + 8) * 2 +
+        this.listMaxCells * this.diffFontSize * 2 + this.syncGutterWidth();
+    return Math.min(Math.max(viewport, content), 50000);
+  }
+
+  private listWidthForMode(): number {
+    if (this.wrapLines) {
+      return this.listViewportWidth > 0 ? this.listViewportWidth : this.viewportWidth;
+    }
+    return this.diffListWidth();
+  }
+
+  private recomputeListMaxCells(): void {
+    let maxCells: number = 0;
+    if (this.viewMode === 1) {
+      const rows: Array<UnifiedRow> = this.unifiedRows;
+      for (let i = 0; i < rows.length; i++) {
+        const segments: Array<DiffSegment> = rows[i].segments;
+        let cells: number = 0;
+        for (let j = 0; j < segments.length; j++) {
+          cells += lineCells(segments[j].text);
+        }
+        if (cells > maxCells) {
+          maxCells = cells;
+        }
+      }
+    } else {
+      const rows: Array<DiffRow> = this.displayRows;
+      for (let i = 0; i < rows.length; i++) {
+        const row: DiffRow = rows[i];
+        if (row.type === DiffRowType.Separator) {
+          continue;
+        }
+        const left: number = lineCells(row.leftText);
+        if (left > maxCells) {
+          maxCells = left;
+        }
+        const right: number = lineCells(row.rightText);
+        if (right > maxCells) {
+          maxCells = right;
+        }
       }
     }
+    this.listMaxCells = maxCells;
+  }
+
+  @Builder
+  diffList() {
+    Scroll() {
+      List({ scroller: this.scroller, space: 0 }) {
+        if (this.viewMode === 0) {
+          ForEach(this.displayRows, (row: DiffRow, index: number) => {
+            ListItem() {
+              this.sideItem(row, index)
+            }
+          }, (row: DiffRow) => row.id.toString())
+        } else {
+          ForEach(this.unifiedRows, (row: UnifiedRow, index: number) => {
+            ListItem() {
+              this.unifiedItem(row, index)
+            }
+          }, (row: UnifiedRow) => row.id.toString())
+        }
+      }
+      .width(this.listWidthForMode())
+      .height('100%')
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
+      .cachedCount(20)
+      // 从 List 层统一处理鼠标拖动，避免跨行拖动时事件被按下行捕获。
+      .onMouse((event?: MouseEvent) => {
+        this.handleListMouse(event);
+      })
+      // 记录 List 在窗口中的位置，用于把鼠标事件换算为 List 局部坐标。
+      .onAreaChange((oldValue: Area, newValue: Area) => {
+        this.listWindowY = Number(newValue.globalPosition.y);
+      })
+      // 拖动选择期间拦截列表滚动，避免选区和内容一起移动。
+      .onScrollFrameBegin((offset: number) => {
+        return { offsetRemain: this.mouseSelecting ? 0 : offset };
+      })
+      // 拖动选择行时暂时关闭列表滚动，避免滚动手势抢占鼠标拖动。
+      .enableScrollInteraction(!this.mouseSelecting)
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.On)
+    .edgeEffect(EdgeEffect.Spring)
     .width('100%')
     .layoutWeight(1)
-    .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
-    .cachedCount(20)
-    // 从 List 层统一处理鼠标拖动，避免跨行拖动时事件被按下行捕获。
-    .onMouse((event?: MouseEvent) => {
-      this.handleListMouse(event);
-    })
-    // 记录 List 在窗口中的位置，用于把鼠标事件换算为 List 局部坐标。
+    .align(Alignment.TopStart)
     .onAreaChange((oldValue: Area, newValue: Area) => {
-      this.listWindowY = Number(newValue.globalPosition.y);
+      const width: number = Number(newValue.width);
+      if (width > 0) {
+        this.listViewportWidth = width;
+      }
     })
-    // 拖动选择期间拦截列表滚动，避免选区和内容一起移动。
-    .onScrollFrameBegin((offset: number) => {
-      return { offsetRemain: this.mouseSelecting ? 0 : offset };
-    })
-    // 拖动选择行时暂时关闭列表滚动，避免滚动手势抢占鼠标拖动。
-    .enableScrollInteraction(!this.mouseSelecting)
   }
 
   @Builder
