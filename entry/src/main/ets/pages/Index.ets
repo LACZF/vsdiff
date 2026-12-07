@@ -107,7 +107,8 @@ struct Index {
   @State replayRightName: string = '';
   @State replayToken: number = 0;
   @State directoryRefreshToken: number = 0;
-  // 全屏查看对比文件：只隐藏应用页头与标签栏，系统状态栏与导航栏保持原样。
+  // 全屏查看对比文件：隐藏应用页头，保留标签栏（文件与功能标签仍可切换），
+  // 系统状态栏与导航栏保持原样。
   @State fullscreen: boolean = false;
   private nextTabKey: number = 1;
   private closeConfirming: boolean = false;
@@ -137,7 +138,7 @@ struct Index {
   }
 
   private selectBase(key: string): void {
-    // 回到功能面板时一定退出全屏，否则页头和标签栏仍是隐藏的，用户无法切回。
+    // 回到功能面板时一定退出全屏，恢复页头显示，否则用户无法使用“新建”入口。
     this.setFullscreen(false);
     this.activeKey = key;
     // 离开对比视图时主动释放焦点，避免隐藏起来的编辑器继续占着输入焦点和软键盘。
@@ -175,6 +176,8 @@ struct Index {
     tab.origin = origin;
     this.tabs = this.tabs.concat([tab]);
     this.activeKey = tab.key;
+    // 打开对比默认进入全屏：页面只留文件/功能标签和差异视图。
+    this.setFullscreen(true);
   }
 
   private diffTitle(diff: FileDiff): string {
@@ -192,6 +195,8 @@ struct Index {
 
   private selectTab(tab: DiffTab): void {
     this.activeKey = tab.key;
+    // 点击对比标签同样默认进入全屏。
+    this.setFullscreen(true);
   }
 
   /**
@@ -289,10 +294,11 @@ struct Index {
 
   build() {
     Column() {
+      // 全屏只隐藏应用页头：标签栏（文件与功能标签）保留，方便随时切换对比。
       if (!this.fullscreen) {
         this.header()
-        this.tabBar()
       }
+      this.tabBar()
       Stack({ alignContent: Alignment.TopStart }) {
         HistoryPanel({
           active: this.activeKey === BASE_HISTORY,

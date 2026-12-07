@@ -109,7 +109,8 @@ class MergeSlot {
 @Component
 export struct DiffView {
   @State session: FileDiff = new FileDiff();
-  // 全屏由页面统一控制：隐藏应用页头与标签栏，只留差异视图本身，系统状态栏保持原样。
+  // 全屏由页面统一控制：隐藏应用页头（标签栏保留），系统状态栏保持原样。
+  // 全屏时本视图只保留文件名与功能按钮，统计、提示等其余信息一律不显示。
   @Prop fullscreen: boolean = false;
   onBack: () => void = () => {};
   onSynced: () => void = () => {};
@@ -2908,7 +2909,10 @@ export struct DiffView {
   build() {
     Column() {
       this.topBar()
-      this.fileInfo()
+      // 文件信息卡片与顶部文件名重复，全屏时不显示。
+      if (!this.fullscreen) {
+        this.fileInfo()
+      }
       this.actionToolbar()
       if (this.syncNotice.length > 0) {
         this.notice(this.syncNotice,
@@ -3002,47 +3006,52 @@ export struct DiffView {
           .fontColor(AppTheme.text)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.headline())
-          .fontSize(11)
-          .fontColor(this.headlineColor())
+        if (!this.fullscreen) {
+          Text(this.headline())
+            .fontSize(11)
+            .fontColor(this.headlineColor())
+        }
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      if (this.session.isBinary) {
-        Row({ space: 6 }) {
-          Text(this.session.leftMissing || this.session.rightMissing ? '仅一侧存在' :
-            `差异 ${this.session.binaryDiffBytes} B`)
-            .fontSize(11)
-            .fontColor(this.session.binaryEqual ? AppTheme.addedText : AppTheme.removedText)
-          Text(`A ${Format.size(this.session.binaryLeftSize)}`)
-            .fontSize(10)
-            .fontColor(AppTheme.textDim)
-          Text(`B ${Format.size(this.session.binaryRightSize)}`)
-            .fontSize(10)
-            .fontColor(AppTheme.textDim)
+      // 统计与摘要属于“其他信息”，全屏时不显示。
+      if (!this.fullscreen) {
+        if (this.session.isBinary) {
+          Row({ space: 6 }) {
+            Text(this.session.leftMissing || this.session.rightMissing ? '仅一侧存在' :
+              `差异 ${this.session.binaryDiffBytes} B`)
+              .fontSize(11)
+              .fontColor(this.session.binaryEqual ? AppTheme.addedText : AppTheme.removedText)
+            Text(`A ${Format.size(this.session.binaryLeftSize)}`)
+              .fontSize(10)
+              .fontColor(AppTheme.textDim)
+            Text(`B ${Format.size(this.session.binaryRightSize)}`)
+              .fontSize(10)
+              .fontColor(AppTheme.textDim)
+          }
+          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+          .backgroundColor(AppTheme.bgPanel)
+          .borderRadius(6)
+        } else {
+          Row({ space: 6 }) {
+            Text(`+${this.session.stats.added}`)
+              .fontSize(11)
+              .fontColor(AppTheme.addedText)
+            Text(`−${this.session.stats.removed}`)
+              .fontSize(11)
+              .fontColor(AppTheme.removedText)
+            Text(`≠${this.session.stats.modified}`)
+              .fontSize(11)
+              .fontColor(AppTheme.modifiedText)
+          }
+          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+          .backgroundColor(AppTheme.bgPanel)
+          .borderRadius(6)
         }
-        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-        .backgroundColor(AppTheme.bgPanel)
-        .borderRadius(6)
-      } else {
-        Row({ space: 6 }) {
-          Text(`+${this.session.stats.added}`)
-            .fontSize(11)
-            .fontColor(AppTheme.addedText)
-          Text(`−${this.session.stats.removed}`)
-            .fontSize(11)
-            .fontColor(AppTheme.removedText)
-          Text(`≠${this.session.stats.modified}`)
-            .fontSize(11)
-            .fontColor(AppTheme.modifiedText)
-        }
-        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-        .backgroundColor(AppTheme.bgPanel)
-        .borderRadius(6)
       }
 
-      // 全屏只保留差异视图：隐藏应用页头与标签栏，退出按钮始终在这里。
+      // 全屏时页面隐藏应用页头（标签栏保留），统计等信息也不再显示，退出按钮始终在这里。
       Text(this.fullscreen ? '退出全屏' : '全屏')
         .fontSize(11)
         .fontColor(this.fullscreen ? '#FFFFFF' : AppTheme.text)
@@ -3124,11 +3133,13 @@ export struct DiffView {
             .borderRadius(6)
         }
         if (this.isEditLayout()) {
-          Text(this.syncing ? '正在保存…' :
-            `${this.sideLabel(this.focusedSide)} · 第 ${this.editorLine} 行`)
-            .fontSize(11)
-            .fontColor(this.syncing ? AppTheme.textFaint : AppTheme.text)
-            .padding({ left: 2, right: 2, top: 6, bottom: 6 })
+          if (!this.fullscreen) {
+            Text(this.syncing ? '正在保存…' :
+              `${this.sideLabel(this.focusedSide)} · 第 ${this.editorLine} 行`)
+              .fontSize(11)
+              .fontColor(this.syncing ? AppTheme.textFaint : AppTheme.text)
+              .padding({ left: 2, right: 2, top: 6, bottom: 6 })
+          }
           if (this.changeRowIndexes.length > 0) {
             Text('上一处')
               .fontSize(11)
@@ -3153,22 +3164,27 @@ export struct DiffView {
                 this.jump(1);
               })
           }
-          Text('每个差异块中间的箭头单独合并该块；选中一行只合并该行，选中多行合并所选行；Ctrl+A 全选后在屏幕正中合并整文件 · Ctrl+S 保存')
-            .fontSize(11)
-            .fontColor(AppTheme.accent)
-            .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-            .backgroundColor(AppTheme.accentSoft)
-            .borderRadius(6)
+          // 操作提示属于“其他信息”，全屏时不显示。
+          if (!this.fullscreen) {
+            Text('每个差异块中间的箭头单独合并该块；选中一行只合并该行，选中多行合并所选行；Ctrl+A 全选后在屏幕正中合并整文件 · Ctrl+S 保存')
+              .fontSize(11)
+              .fontColor(AppTheme.accent)
+              .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+              .backgroundColor(AppTheme.accentSoft)
+              .borderRadius(6)
+          }
         } else if (this.canPatchText()) {
           this.fileSyncButtons()
-          Text(this.canEditAnySide() ?
-            '行号或符号选择行；切到并排可直接编辑；箭头或块首操作栏同步' :
-            '中间箭头/块首操作栏同步；拖动或 Shift+点击选择多行，Ctrl+A 全选')
-            .fontSize(11)
-            .fontColor(AppTheme.textDim)
-            .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-            .backgroundColor(AppTheme.bgPanel)
-            .borderRadius(6)
+          if (!this.fullscreen) {
+            Text(this.canEditAnySide() ?
+              '行号或符号选择行；切到并排可直接编辑；箭头或块首操作栏同步' :
+              '中间箭头/块首操作栏同步；拖动或 Shift+点击选择多行，Ctrl+A 全选')
+              .fontSize(11)
+              .fontColor(AppTheme.textDim)
+              .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+              .backgroundColor(AppTheme.bgPanel)
+              .borderRadius(6)
+          }
           if (this.hasSelection()) {
             Text('取消选择')
               .fontSize(11)
@@ -3181,7 +3197,7 @@ export struct DiffView {
               })
           }
         } else if (this.canCopyWholeFile()) {
-          if (!this.session.isBinary && this.session.textTruncated) {
+          if (!this.fullscreen && !this.session.isBinary && this.session.textTruncated) {
             Text('文件过大 · 仅整文件同步')
               .fontSize(11)
               .fontColor(AppTheme.modifiedText)
@@ -3193,12 +3209,15 @@ export struct DiffView {
         }
 
         if (this.session.isBinary) {
-          Text(`二进制 · ${this.session.binaryRangeCount} 个区块`)
-            .fontSize(11)
-            .fontColor(AppTheme.textDim)
-            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .backgroundColor(AppTheme.bgInput)
-            .borderRadius(6)
+          // “N 个区块”属于统计信息，全屏时不显示；“每组”分组按钮是功能，保留。
+          if (!this.fullscreen) {
+            Text(`二进制 · ${this.session.binaryRangeCount} 个区块`)
+              .fontSize(11)
+              .fontColor(AppTheme.textDim)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .backgroundColor(AppTheme.bgInput)
+              .borderRadius(6)
+          }
 
           Text('每组')
             .fontSize(11)
