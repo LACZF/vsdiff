@@ -38,6 +38,18 @@ class WordDiffResult {
   right: Array<DiffSegment> = [];
 }
 
+/** Myers 回溯中的一个操作：Equal/Delete 记 a 侧下标，Insert 记 b 侧下标。 */
+class IdOp {
+  kind: DiffOpKind = DiffOpKind.Equal;
+  index: number = -1;
+}
+
+/** 两侧字符串序列驻留后的整数 id，比较时用整数等值代替字符串比较。 */
+class InternedPair {
+  aIds: Int32Array = new Int32Array(0);
+  bIds: Int32Array = new Int32Array(0);
+}
+
 export class DiffRowsResult {
   rows: Array<DiffRow> = [];
   stats: DiffStats = new DiffStats();
@@ -98,7 +110,7 @@ export class TextDiffEngine {
     const midA: Array<string> = a.slice(prefix, n - suffix);
     const midB: Array<string> = b.slice(prefix, m - suffix);
     let middleOps: Array<DiffOp> | undefined =
-      TextDiffEngine.myers(midA, midB, TextDiffEngine.MAX_LINE_DIFF_STEPS);
+      TextDiffEngine.diffOps(midA, midB, TextDiffEngine.MAX_LINE_DIFF_STEPS);
     if (middleOps === undefined) {
       middleOps = TextDiffEngine.fallbackOps(midA, midB);
     }
@@ -117,10 +129,65 @@ export class TextDiffEngine {
   }
 
   /**
-   * Myers O(ND) 差异算法。返回 undefined 表示超过步数上限。
+   * 先把两侧行/词驻留为整数 id 再做 Myers 差异。
+   * 热循环里每步都在比较元素，字符串比较远慢于整数等值，
+   * 大文件（几千行、上万 token）时先把元素换成 Int32Array 能快一个量级。
+   */
+  private static diffOps(a: Array<string>, b: Array<string>, maxD: number): Array<DiffOp> | undefined {
+    const pair: InternedPair = TextDiffEngine.internIds(a, b);
+    const idOps: Array<IdOp> | undefined =
+      TextDiffEngine.myersIds(pair.aIds, pair.bIds, maxD);
+    if (idOps === undefined) {
+      return undefined;
+    }
+    const ops: Array<DiffOp> = [];
+    for (let i = 0; i < idOps.length; i++) {
+      const idOp: IdOp = idOps[i];
+      if (idOp.kind === DiffOpKind.Equal) {
+        ops.push(DiffOp.equal(a[idOp.index]));
+      } else if (idOp.kind === DiffOpKind.Delete) {
+        ops.push(DiffOp.del(a[idOp.index]));
+      } else {
+        ops.push(DiffOp.ins(b[idOp.index]));
+      }
+    }
+    return ops;
+  }
+
+  /** 把两侧行/词序列映射为整数 id：相同内容得到相同 id。 */
+  private static internIds(a: Array<string>, b: Array<string>): InternedPair {
+    const pair: InternedPair = new InternedPair();
+    const ids: Map<string, number> = new Map<string, number>();
+    const aIds: Int32Array = new Int32Array(a.length);
+    for (let i = 0; i < a.length; i++) {
+      const key: string = a[i];
+      let id: number | undefined = ids.get(key);
+      if (id === undefined) {
+        id = ids.size;
+        ids.set(key, id);
+      }
+      aIds[i] = id;
+    }
+    const bIds: Int32Array = new Int32Array(b.length);
+    for (let i = 0; i < b.length; i++) {
+      const key: string = b[i];
+      let id: number | undefined = ids.get(key);
+      if (id === undefined) {
+        id = ids.size;
+        ids.set(key, id);
+      }
+      bIds[i] = id;
+    }
+    pair.aIds = aIds;
+    pair.bIds = bIds;
+    return pair;
+  }
+
+  /**
+   * Myers O(ND) 差异算法（整数 id 版）。返回 undefined 表示超过步数上限。
    * trace 只保留每一步 k 范围内需要回溯的值，内存占用约为 O(D^2)。
    */
-  private static myers(a: Array<string>, b: Array<string>, maxD: number): Array<DiffOp> | undefined {
+  private static myersIds(a: Int32Array, b: Int32Array, maxD: number): Array<IdOp> | undefined {
     const n: number = a.length;
     const m: number = b.length;
     const max: number = n + m;
@@ -170,7 +237,7 @@ export class TextDiffEngine {
 
     let x: number = n;
     let y: number = m;
-    const reversed: Array<DiffOp> = [];
+    const reversed: Array<IdOp> = [];
     for (let depth = foundD; depth > 0; depth--) {
       const snapshot: Int32Array = traces[depth];
       const localOffset: number = depth + 1;
@@ -185,29 +252,47 @@ export class TextDiffEngine {
       const prevX: number = snapshot[prevK + localOffset];
       const prevY: number = prevX - prevK;
       while (x > prevX && y > prevY) {
-        reversed.push(DiffOp.equal(a[x - 1]));
+        const op = new IdOp();
+        op.kind = DiffOpKind.Equal;
+        op.index = x - 1;
+        reversed.push(op);
         x -= 1;
         y -= 1;
       }
       if (x === prevX) {
-        reversed.push(DiffOp.ins(b[y - 1]));
+        const op = new IdOp();
+        op.kind = DiffOpKind.Insert;
+        op.index = y - 1;
+        reversed.push(op);
         y -= 1;
       } else {
-        reversed.push(DiffOp.del(a[x - 1]));
+        const op = new IdOp();
+        op.kind = DiffOpKind.Delete;
+        op.index = x - 1;
+        reversed.push(op);
         x -= 1;
       }
     }
     while (x > 0 && y > 0) {
-      reversed.push(DiffOp.equal(a[x - 1]));
+      const op = new IdOp();
+      op.kind = DiffOpKind.Equal;
+      op.index = x - 1;
+      reversed.push(op);
       x -= 1;
       y -= 1;
     }
     while (x > 0) {
-      reversed.push(DiffOp.del(a[x - 1]));
+      const op = new IdOp();
+      op.kind = DiffOpKind.Delete;
+      op.index = x - 1;
+      reversed.push(op);
       x -= 1;
     }
     while (y > 0) {
-      reversed.push(DiffOp.ins(b[y - 1]));
+      const op = new IdOp();
+      op.kind = DiffOpKind.Insert;
+      op.index = y - 1;
+      reversed.push(op);
       y -= 1;
     }
     reversed.reverse();
@@ -289,7 +374,7 @@ export class TextDiffEngine {
     const leftTokens: Array<string> = TextDiffEngine.tokenize(left);
     const rightTokens: Array<string> = TextDiffEngine.tokenize(right);
     const ops: Array<DiffOp> | undefined =
-      TextDiffEngine.myers(leftTokens, rightTokens, TextDiffEngine.MAX_WORD_DIFF_STEPS);
+      TextDiffEngine.diffOps(leftTokens, rightTokens, TextDiffEngine.MAX_WORD_DIFF_STEPS);
     if (ops === undefined) {
       result.left = [DiffSegment.of(left, true)];
       result.right = [DiffSegment.of(right, true)];

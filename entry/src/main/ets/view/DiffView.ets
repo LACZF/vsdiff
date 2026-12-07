@@ -53,6 +53,10 @@ class ScrollEchoMark {
   at: number = 0;
 }
 
+/** 编辑器填充时单个 span 允许的最大行数/字符数，防止合并出超长 span。 */
+const EDITOR_SPAN_MAX_LINES: number = 512;
+const EDITOR_SPAN_MAX_CHARS: number = 32768;
+
 /**
  * 编辑器一侧的“补齐后行模型”。
  * 为了让左右编辑器逐行对齐，本侧缺失的行（对侧的新增块）用占位行补齐；
@@ -883,20 +887,35 @@ export struct DiffView {
     }
     const styles: Array<EditorLineStyle> = this.buildEditorLines(side);
     try {
-      // 每行先作为一个普通文本 span 写入，减少大文件打开时的 addTextSpan 次数；
-      // 差异背景和词级加粗随后通过 updateSpanStyle 增量应用。
-      for (let i = 0; i < pad.count; i++) {
-        const lineStyle: EditorLineStyle = styles[i];
-        if (pad.lines[i].length > 0) {
-          controller.addTextSpan(pad.lines[i], {
-            style: this.editorTextStyle(side, lineStyle.type, false)
+      // 连续同样式的行合并成一个 span 写入：大文件逐行 addTextSpan 是打开慢的
+      // 主因之一（每行文本+换行各一次，几千行就是上万次跨组件调用），而相同行
+      // 长跑道占绝大多数，合并后 span 数从约 2×行数降到样式段数。
+      // 差异背景和词级加粗随后仍由 updateSpanStyle 按字符区间增量应用，
+      // 与 span 划分无关；行尾换行跟随所在行的样式，语义与逐行写入一致。
+      let i: number = 0;
+      while (i < pad.count) {
+        const type: DiffRowType = styles[i].type;
+        let j: number = i;
+        let chars: number = pad.lines[i].length;
+        while (j + 1 < pad.count && styles[j + 1].type === type &&
+          j - i + 1 < EDITOR_SPAN_MAX_LINES &&
+          chars + pad.lines[j + 1].length + 1 <= EDITOR_SPAN_MAX_CHARS) {
+          j += 1;
+          chars += pad.lines[j].length + 1;
+        }
+        let text: string = pad.lines[i];
+        for (let k: number = i + 1; k <= j; k++) {
+          text += '\n' + pad.lines[k];
+        }
+        if (j < pad.count - 1) {
+          text += '\n';
+        }
+        if (text.length > 0) {
+          controller.addTextSpan(text, {
+            style: this.editorTextStyle(side, type, false)
           });
         }
-        if (i < pad.count - 1) {
-          controller.addTextSpan('\n', {
-            style: this.editorTextStyle(side, lineStyle.type, false)
-          });
-        }
+        i = j + 1;
       }
       this.setEditorReadyForSide(side, true);
       this.initAppliedTypes(side);
@@ -2913,7 +2932,6 @@ export struct DiffView {
       if (!this.fullscreen) {
         this.fileInfo()
       }
-      this.actionToolbar()
       if (this.syncNotice.length > 0) {
         this.notice(this.syncNotice,
           this.syncError ? AppTheme.removedText : AppTheme.addedText,
@@ -3012,7 +3030,9 @@ export struct DiffView {
             .fontColor(this.headlineColor())
         }
       }
-      .layoutWeight(1)
+      // 文件名不再独占剩余宽度：工具栏按钮上移到同一行，与“退出全屏”对齐，
+      // 文件名过长时省略，剩余空间留给可横向滚动的工具栏。
+      .constraintSize({ maxWidth: '40%' })
       .alignItems(HorizontalAlign.Start)
 
       // 统计与摘要属于“其他信息”，全屏时不显示。
@@ -3050,6 +3070,9 @@ export struct DiffView {
           .borderRadius(6)
         }
       }
+
+      // 功能按钮上移到顶栏中间，与“退出全屏”同一行垂直对齐；空间不足时可横向滚动。
+      this.actionToolbar()
 
       // 全屏时页面隐藏应用页头（标签栏保留），统计等信息也不再显示，退出按钮始终在这里。
       Text(this.fullscreen ? '退出全屏' : '全屏')
@@ -3352,12 +3375,11 @@ export struct DiffView {
             })
         }
       }
-      .padding({ left: 12, right: 12 })
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
-    .width('100%')
-    .height(38)
+    // 顶栏中间的弹性区域：占满文件名与“退出全屏”之间的剩余宽度，内容超出时横向滚动。
+    .layoutWeight(1)
   }
 
   @Builder
