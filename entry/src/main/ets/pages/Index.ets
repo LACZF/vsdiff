@@ -168,6 +168,17 @@ struct Index {
    */
   private pushDiff(diff: FileDiff): void {
     const origin: string = this.isBaseKey(this.activeKey) ? this.activeKey : BASE_HISTORY;
+    // 同一对文件已经打开过就直接切回原标签（保留其中的编辑状态），不再重复新增。
+    const identity: string = this.diffIdentity(diff);
+    if (identity.length > 0) {
+      for (let i = 0; i < this.tabs.length; i++) {
+        if (this.diffIdentity(this.tabs[i].diff) === identity) {
+          this.activeKey = this.tabs[i].key;
+          this.setFullscreen(true);
+          return;
+        }
+      }
+    }
     const tab: DiffTab = new DiffTab();
     tab.key = `tab-${this.nextTabKey}`;
     this.nextTabKey += 1;
@@ -178,6 +189,20 @@ struct Index {
     this.activeKey = tab.key;
     // 打开对比默认进入全屏：页面只留文件/功能标签和差异视图。
     this.setFullscreen(true);
+  }
+
+  /**
+   * 对比标签的去重身份：同一对文件（左右文件引用都相同）只开一个标签。
+   * 空白对比、两侧都还没有路径的会话没有身份，每次“新建”都开新标签。
+   */
+  private diffIdentity(diff: FileDiff): string {
+    if (diff.scratchLeft || diff.scratchRight) {
+      return '';
+    }
+    if (diff.leftRef.length === 0 && diff.rightRef.length === 0) {
+      return '';
+    }
+    return `${diff.leftRef}\n${diff.rightRef}`;
   }
 
   private diffTitle(diff: FileDiff): string {
