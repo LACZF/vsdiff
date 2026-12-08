@@ -1,4 +1,4 @@
-# VsDiff
+# Diffly
 
 一个运行在 HarmonyOS 上的文件与目录差异比较工具，交互和视觉风格参考 VS Code 的 **Compare Selected** / **Compare Folders** 功能，支持新建空白文件对比，并保存最近比较历史。
 

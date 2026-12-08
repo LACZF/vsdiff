@@ -438,8 +438,8 @@ struct Index {
   @Builder
   header() {
     Row({ space: 10 }) {
-      Text('VS')
-        .fontSize(15)
+      Text('D')
+        .fontSize(17)
         .fontWeight(FontWeight.Bold)
         .fontColor('#FFFFFF')
         .width(38)
@@ -451,7 +451,7 @@ struct Index {
           colors: [['#0E639C', 0.0], ['#007ACC', 1.0]]
         })
       Column({ space: 2 }) {
-        Text('VsDiff')
+        Text('Diffly')
           .fontSize(17)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppTheme.text)

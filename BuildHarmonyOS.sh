@@ -1,7 +1,7 @@
 #!/bin/sh
-#  VSDiff, a visual diff tool for HarmonyOS.
+#  Diffly, a visual diff tool for HarmonyOS.
 #
-#  Build the VSDiff HarmonyOS application.
+#  Build the Diffly HarmonyOS application.
 #
 #  Usage: ./BuildHarmonyOS.sh [debug|release] [run]
 #

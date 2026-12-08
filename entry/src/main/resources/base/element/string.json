@@ -6,11 +6,11 @@
     },
     {
       "name": "EntryAbility_desc",
-      "value": "VsDiff 文件与文本比较"
+      "value": "Diffly 文件与文本比较"
     },
     {
       "name": "EntryAbility_label",
-      "value": "VsDiff"
+      "value": "Diffly"
     }
   ]
 }
