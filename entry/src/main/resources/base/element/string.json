@@ -6,11 +6,11 @@
     },
     {
       "name": "EntryAbility_desc",
-      "value": "Diffly 文件与文本比较"
+      "value": "TwinDiff 文件与文本比较"
     },
     {
       "name": "EntryAbility_label",
-      "value": "Diffly"
+      "value": "TwinDiff"
     }
   ]
 }

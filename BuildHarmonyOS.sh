@@ -1,7 +1,7 @@
 #!/bin/sh
-#  Diffly, a visual diff tool for HarmonyOS.
+#  TwinDiff, a visual diff tool for HarmonyOS.
 #
-#  Build the Diffly HarmonyOS application.
+#  Build the TwinDiff HarmonyOS application.
 #
 #  Usage: ./BuildHarmonyOS.sh [debug|release] [run]
 #
