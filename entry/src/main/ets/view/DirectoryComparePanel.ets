@@ -45,6 +45,15 @@ export struct DirectoryComparePanel {
 
   onCompared: (diff: FileDiff) => void = () => {};
 
+  aboutToAppear(): void {
+    // 标签创建时可能已带着重放参数（从历史记录打开的目录比较）。
+    // @Watch 在 @Prop 初始赋值时不会触发，这里主动应用一次，
+    // 让面板直接开始扫描并进入结果页，而不是停在目录选择页。
+    if (this.replayToken > 0) {
+      this.applyReplay();
+    }
+  }
+
   private listLimit: number = 3000;
   private pendingReplay: boolean = false;
   private pendingExternalRefresh: boolean = false;
