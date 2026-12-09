@@ -1,4 +1,4 @@
-# Diffly 发布信息
+# TwinDiff 发布信息
 
 发布相关配置、构建方式与版本历史的统一归档。日常使用说明见 [README.md](README.md)。
 
@@ -6,7 +6,7 @@
 
 | 项目 | 值 | 说明 |
 | --- | --- | --- |
-| 应用名称 | Diffly | 原 VsDiff，桌面图标与页头均已更名 |
+| 应用名称 | TwinDiff | 曾用名 VsDiff、Diffly，桌面图标与页头均已更名 |
 | bundleName | `com.example.VsDiff` | 与 AGC 发布 Profile 匹配，**不要修改**，否则发布签名失败 |
 | 版本号 | 1.0.0（versionCode 1000000） | 定义在 `AppScope/app.json5`，发布前递增 |
 | 目标 SDK | HarmonyOS 6.1.0(23) | 见 `build-profile.json5` |
@@ -66,4 +66,7 @@
 - `fix`：同一对文件重复打开时复用已有标签，不再重复新增。
 - `perf`：差异计算（Myers）改为整数 id 驻留比较；编辑器填充合并连续同样式行，大幅减少 span 数。
 - `ui`：工具栏上移至顶栏，与“退出全屏”同行对齐。
-- `chore`：应用更名 VsDiff → **Diffly**（显示名；bundleName 不变）。
+- `chore`：应用定名 **TwinDiff**（曾用名 VsDiff、Diffly；显示名，bundleName 不变）。
+- `chore`：发布归档按新名整理——归档目录更名 `TwinDiff-v1.0.0`，重新生成发布签名 HAP / APP 与源码包，重算 SHA256 校验和。
+- `feat`：文件比较、目录比较改为可多开的工作标签，取消“历史”固定功能标签（首页即历史记录），通过“＋ 新建”菜单按需打开；页头与标签栏合并为一条应用栏，标签与“＋ 新建”按钮同行对齐。
+- `fix`：从历史打开目录比较时直接开始扫描并进入结果页——标签创建时主动应用重放参数（`@Prop` 初始赋值不触发 `@Watch`，此前停留在目录选择页）。
